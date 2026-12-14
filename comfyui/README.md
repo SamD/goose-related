@@ -94,9 +94,8 @@ You can use any checkpoints and LoRAs you like. Just make the paths in your mani
 
 1. **Clone this repo** and put the models in place (see above).
 2. **Point everything at your server.** Export `COMFY_LOCAL_URL` so comfy-cli and `build_wf_manifest.py` (which uses it to check that your LoRAs exist) both reach the server. Also set the `comfyui_url` default in `demo-text-to-image.yaml` to the same address, for example `http://127.0.0.1:8188`, or pass it as a parameter.
-3. **Set your goose provider.** In `demo-text-to-image.yaml`, the `settings:` block names a provider and model. Change them to yours, or remove those two lines to use your goose default. For a self-hosted model, see "Using a custom provider" below.
-4. **Edit `demo_batch.yaml`** or write your own manifest.
-5. **Run it:**
+3. **Edit `demo_batch.yaml`** or write your own manifest.
+4. **Run it**, passing your own provider and model (the recipes do not hardcode either):
 
 `
 *NOTE*: checkpoints and LoRAs out there can potentially lean toward NSFW output no matter what you ask for. I set SFW defaults in the prompts, but prompts are guidance, not a guarantee, so review results before sharing, and use at your own discretion.
@@ -105,16 +104,15 @@ You can use any checkpoints and LoRAs you like. Just make the paths in your mani
 
    ```bash
    goose run --interactive \
-     --provider <your-provider> \
+     --provider <provider> --model <model> \
      --recipe ./demo-text-to-image-sweep.yaml \
      --params manifest_file=./demo_batch.yaml
    ```
 
-   - `--provider` is the name of a provider you have already configured in goose (`goose configure`), such as a built-in one or a custom provider. Add `--model <model>` to override the model too. You can also set `GOOSE_PROVIDER` and `GOOSE_MODEL` as environment variables instead.
+   - `--provider` is the name of a provider you have already configured in goose (`goose configure`), such as a built-in one or a custom provider (see "Using a custom provider" below). `--model` is the model to use with it. You can also set `GOOSE_PROVIDER` and `GOOSE_MODEL` as environment variables instead.
    - `--interactive` keeps the session open after the run so you can follow up. Drop it for a one-shot run.
-   - The subrecipe has its own `goose_provider` and `goose_model` in its `settings:` block (step 3), so set those to match.
 
-6. **Find the images** in `outputs/` next to the recipe. goose prints a results table when it finishes.
+5. **Find the images** in `outputs/` next to the recipe. goose prints a results table when it finishes.
 
 ## Using a custom provider (OpenAI-compatible endpoint)
 
@@ -157,7 +155,7 @@ If you run your own model server (llama.cpp, Ollama, vLLM, LM Studio and so on) 
 }
 ```
 
-- The `name` value is what you pass to `--provider` and what goes in `goose_provider` in the subrecipe. In this example that is `my-local-llm`.
+- The `name` value is what you pass to `--provider`. In this example that is `my-local-llm`.
 - Replace `base_url` and the model `name` with your server's address and the model it serves. Set `context_limit` to the model's real context window.
 - `reasoning` and `preserves_thinking` describe the model, so set them to match yours.
 

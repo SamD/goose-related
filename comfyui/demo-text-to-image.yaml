@@ -89,8 +89,6 @@ extensions:
     name: todo
 
 settings:
-  goose_provider: lxc-queenbee-egpu
-  goose_model: default
   temperature: 0.2
   # Safety bound: this recipe needs 3 turns (build, run+download, final_output).
   # Without it a model that misses the last call spirals instead of stopping.

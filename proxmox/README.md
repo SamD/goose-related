@@ -4,6 +4,15 @@ Goose recipes that upgrade [Proxmox VE](https://www.proxmox.com/) hosts and thei
 guests (LXC containers and VMs) end-to-end — packages, reboots, health checks,
 snapshots for rollback, and an audit log of every action.
 
+## Why
+
+I used to patch my home lab (several mini-PC Proxmox clusters) with clush shell
+scripts. They worked well until something failed, and then finding out what
+went wrong, and on which node, meant digging through raw output. A recipe that
+runs the same steps but investigates and reports failures in plain language
+fits that problem better, and goose's recipes/subrecipes map neatly onto
+"one host" and "one guest" units of work.
+
 ## What it does
 
 The orchestrator (`proxmox-upgrade.yaml`) works in two phases:
@@ -11,12 +20,32 @@ The orchestrator (`proxmox-upgrade.yaml`) works in two phases:
 - **Phase 1 — Host upgrades:** one host at a time, in order. Each host gets a
   full `apt full-upgrade` (this carries PVE version bumps too), graceful
   shutdown of all guests (60 s grace period, then force), reboot, connectivity
-  wait, package cleanup, health verification, and guest auto-start checks. A
+  wait, package cleanup, health verification (including a `pvecm status`
+  quorum check if the host is clustered), and guest auto-start checks. A
   failed host does not block the rest of the fleet.
 - **Phase 2 — Guest upgrades:** for each successfully upgraded host, every
   guest is snapshotted first (rollback point), then its packages are upgraded,
   cleaned up, and health-checked. Guests keep their original run-state
-  (stopped stays stopped).
+  (stopped stays stopped). If a guest's package system is left broken, the
+  recipe stops there for that guest, skips cleanup, and reports what failed
+  and how to fix it.
+
+Both subrecipes are declared with `sequential_when_repeated: true`, so goose
+runs repeated calls one at a time: one host at a time, and one guest at a time
+within a host.
+
+### Example runs
+
+A host and its guests upgraded end to end, with a partial failure reported
+(VM 100 left with unconfigured packages, with next steps):
+
+![Host and guest upgrade with a partial guest failure](screenshots/goose_pmox_upgrade_host_and_guests_2.png)
+
+Asking a follow-up question about a logged item in interactive mode:
+
+![Interactive follow-up about failed systemd units](screenshots/goose_pmox_upgrade_host_and_guests_interactive.png)
+
+Other captures are in [`screenshots/`](screenshots/).
 
 Every command and outcome is appended to `./proxmox-upgrade.log`, and you get a
 final summary table plus a list of anything needing human attention.
@@ -42,19 +71,21 @@ final summary table plus a list of anything needing human attention.
 ## Quickstart
 
 All examples assume you are in the directory containing the recipe files.
+Provider and model are deliberately not hardcoded in the recipes; pass
+`--provider` and `--model` for whatever you have configured.
+
+### Interactive mode (watch and approve each step) — start here
+
+```bash
+goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" --interactive
+```
 
 ### Upgrade multiple hosts and all their guests
 
 ```bash
 goose run --recipe proxmox-upgrade.yaml \
   --params hosts="pve1 pve2" \
-  --provider anthropic --model claude-sonnet-4-5
-```
-
-### Interactive mode (watch and approve each step)
-
-```bash
-goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" --interactive
+  --provider <provider> --model <model>
 ```
 
 ### Upgrade a single host only (no guest upgrades)
@@ -62,7 +93,7 @@ goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" --interactive
 ```bash
 goose run --recipe proxmox-upgrade-host.yaml \
   --params host="pve1" \
-  --provider anthropic --model claude-sonnet-4-5
+  --provider <provider> --model <model>
 ```
 
 > Note: the standalone host subrecipe still returns a guest inventory, but
@@ -74,7 +105,7 @@ goose run --recipe proxmox-upgrade-host.yaml \
 # A VM
 goose run --recipe proxmox-upgrade-guest.yaml \
   --params host=pve1 --params guest_id=101 --params guest_type=vm \
-  --provider anthropic --model claude-sonnet-4-5
+  --provider <provider> --model <model>
 
 # An LXC container
 goose run --recipe proxmox-upgrade-guest.yaml \
@@ -99,6 +130,24 @@ goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" \
 - **Proxmox VE** on Debian (standard PVE install), reachable by hostname or IP.
 - Hosts are upgraded **sequentially**, so plan downtime accordingly: each host
   reboots mid-run and its guests go down until it comes back.
+
+## What it will and won't do on its own
+
+An LLM drives the steps, so behavior is not fully deterministic. Run with
+`--interactive` first, and before relying on it for anything important.
+
+- **Without asking:** `apt update` / `full-upgrade`, `autoclean` /
+  `autoremove --purge`, snapshotting guests, rebooting the host, and stopping
+  guests (graceful for 60 s, then forced). The forced stop is explicitly
+  sanctioned in the recipe.
+- **Asks first (or reports instead of acting):** other destructive actions
+  such as config edits, volume removal or restores, and proceeding without a
+  rollback point when a VM snapshot fails.
+- **Stops:** if SSH to a host fails outright, or if a guest's package system
+  is still broken after repair attempts fail.
+- **No dry-run mode.** There is no way to preview changes; the recipe prints
+  its planned step list before starting, which is the closest equivalent.
+- It runs as root over SSH, so scope the hosts you pass it accordingly.
 
 ## Current limitations
 
