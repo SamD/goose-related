@@ -1,0 +1,208 @@
+# ============================================================================
+# Proxmox Host Upgrade — single host (subrecipe)
+#
+# Upgrades ONE Proxmox VE host end-to-end: apt full-upgrade, guest shutdown,
+# reboot, cleanup, health verification. Returns a guest inventory so the
+# parent orchestrator can upgrade guests next.
+#
+# USAGE (headless):
+#   goose run --recipe proxmox-upgrade-host.yaml \
+#     --params host=pve1 \
+#     --provider <your-provider> --model <your-model>
+#
+# EXAMPLES:
+#   # Local Ollama:
+#   goose run --recipe proxmox-upgrade-host.yaml --params host=pve1 \
+#     --provider ollama --model llama3.3
+#
+#   # Anthropic:
+#   goose run --recipe proxmox-upgrade-host.yaml --params host=pve1 \
+#     --provider anthropic --model claude-sonnet-4-5
+#
+#   # Custom provider (see ~/.config/goose/custom_providers/):
+#   goose run --recipe proxmox-upgrade-host.yaml --params host=pve1 \
+#     --provider my-provider --model my-model
+#
+# Interactive mode (goose Desktop or TUI) uses the `prompt` field directly:
+#   goose run --recipe proxmox-upgrade-host.yaml --params host=pve1 --interactive
+#
+# NOTE: provider/model are intentionally NOT hardcoded here — pass them via
+# --provider/--model so the recipe works on any machine.
+# ============================================================================
+version: "1.0.0"
+title: "Proxmox Host Upgrade (single host)"
+description: >
+  Subrecipe: upgrade ONE Proxmox VE host end-to-end — apt upgrade (may bump
+  the PVE version), shut down all VMs/LXCs (60s grace then force), reboot,
+  wait for connectivity, clean stale packages, verify health, ensure guests
+  auto-start. Returns a guest inventory for the parent orchestrator.
+
+parameters:
+  - key: host
+    input_type: string
+    requirement: required
+    description: "Hostname or IP of the Proxmox VE host to upgrade (SSH as root)."
+  - key: log_file
+    input_type: string
+    requirement: optional
+    default: "./proxmox-upgrade.log"
+    description: "Path to the append-only action log for this run."
+
+prompt: |
+  You are upgrading ONE Proxmox VE host. Host: {{ host }}
+
+  Access it over SSH as root (assume key-based auth is already set up; if
+  SSH fails outright, report and STOP — do not attempt console workarounds
+  without asking). All Proxmox commands run ON the host via ssh.
+
+  Work strictly in the phases below, in order. Record every command and its
+  outcome as you go; your final report must include the guest inventory.
+
+
+
+  ## Ordered steps output (required — at start)
+
+  Before executing anything, print the FULL ordered step list for this
+  run to the user, numbered, exactly as it will be executed, e.g.:
+
+    Planned steps for this run:
+      1. [phase0]   SSH connectivity + inventory (host/guests, holds, dpkg state)
+      2. [phase0.5] Snapshot each guest for rollback (VM: qm snapshot, LXC: pct snapshot)
+      3. [phase1]   apt update + apt full-upgrade -y (repair once if broken)
+      4. [phase2]   apt autoclean + autoremove --purge
+      5. [phase3]   Health checks (network, failed units, dmesg/journal)
+      6. [phase4]   Restore original run-state (stop guests that were stopped)
+      7. [final]    Summary report + log file path
+
+  Adapt the list to the actual parameters (which hosts/guests, which
+  phases apply). Print it BEFORE the first action so the user knows
+  what is about to happen and in what order.
+
+  ## Logging (required — every step)
+
+  Append one line per action to `{{ log_file }}` (create it if missing;
+  create the directory if needed). Format:
+
+    <ISO-8601 timestamp> | <phase> | <action> | <result>
+
+  Examples:
+    2026-12-11T23:30:00Z | phase0 | ssh connectivity check bee1 | ok
+    2026-12-11T23:31:12Z | phase0.5 | qm snapshot 101 pre-upgrade-101 | ok
+    2026-12-11T23:45:03Z | phase1 | apt full-upgrade -y | 62 packages upgraded
+
+  Log EVERY command you run and its outcome — including failures and
+  retries. The log is the audit trail; if a later step needs to explain
+  an earlier one, the log must contain it. Flush after each line (append
+  mode, no buffering).
+
+  ## Phase 0 — Preflight
+
+  1. Verify SSH connectivity: `ssh root@{{ host }} 'hostname; pveversion'`.
+  2. Record the current PVE version and kernel (`uname -r`) — you will
+     compare after reboot.
+  3. Check for held packages or partial states:
+     `apt-mark showhold`, `dpkg --audit`. If dpkg is in a broken state,
+     report and STOP (do not force).
+  4. Inventory the guests NOW (this is the inventory you will return):
+     - VMs:  `qm list`  (capture vmid, name, status)
+     - LXCs: `pct list` (capture vmid, name, status)
+     Also capture which have `onboot`: `qm config <id> | grep onboot` and
+     `pct config <vmid> | grep onboot`.
+
+  ## Phase 1 — Package upgrade
+
+  1. `apt update`
+  2. `apt full-upgrade -y` (this is what carries Proxmox version bumps;
+     prefer it over plain `apt upgrade`). If it asks about config-file
+     prompts, keep the maintainer/installed default unless clearly broken —
+     but if a prompt is ambiguous and consequential, note it rather than
+     guessing wildly.
+  3. If the upgrade exits non-zero or leaves dpkg broken, run
+     `dpkg --configure -a` and `apt --fix-broken install -y` ONCE, then
+     re-check. If still broken: STOP, report exact errors, do not reboot yet
+     (ask the user).
+
+  ## Phase 2 — Shut down guests
+
+  For every guest from the Phase 0 inventory that is currently RUNNING:
+
+  1. Graceful shutdown:
+     - VMs:  `qm shutdown <vmid> --timeout 60` (wait up to 60s for it to
+       reach 'stopped')
+     - LXCs: `pct shutdown <vmid>` then poll `pct status <vmid>` up to 60s
+  2. If still running after 60 seconds: FORCE it (sanctioned, no consent
+     needed): `qm stop <vmid>` / `pct stop <vmid>`.
+  3. Verify every guest reports 'stopped' before proceeding.
+
+  ## Phase 3 — Reboot the host
+
+  1. `reboot` (or `ssh root@{{ host }} 'reboot'` — the session will drop).
+  2. Wait for the host to come back: poll SSH every 15s for up to 15
+     minutes: `ssh -o ConnectTimeout=5 -o BatchMode=yes root@{{ host }} true`.
+     Also confirm it is the SAME host (hostname matches) and not a stale
+     ARP/connection.
+  3. If not reachable after 15 minutes: report and STOP for this host.
+     Do not take destructive action (no console reset, no boot-order
+     changes) without asking the user.
+
+  ## Phase 4 — Post-reboot cleanup and verification
+
+  1. Confirm the new state: `pveversion`, `uname -r` (compare to Phase 0 —
+     note whether the PVE version changed).
+  2. Cleanup stale/redundant packages (sanctioned, non-destructive to
+     user data):
+     - `apt autoclean -y`
+     - `apt autoremove --purge -y`
+     - `apt clean` (optional)
+     Do NOT remove anything autoremove did not explicitly propose.
+  3. General health check (lightweight, not exhaustive):
+     - Network: default route exists, `ping -c2` the gateway, DNS resolves
+       (`getent hosts deb.debian.org` or the configured resolver).
+     - Services: `systemctl --failed` — list any failed units; investigate
+       anything Proxmox-related (pve-cluster, pvedaemon, pveproxy,
+       pvestatd, corosync if clustered, networking).
+     - Kernel log: `dmesg --level=err,crit,alert,emerg | tail -50` — flag
+       anything new since boot.
+     - `journalctl -p err -b --no-pager | tail -50` — same.
+     - PVE cluster/quorum sanity if the host is clustered:
+       `pvecm status` (quorate?).
+  4. Ensure guests are running:
+     - For each guest with `onboot: 1` that is NOT running:
+       `qm start <vmid>` / `pct start <vmid>`.
+     - If a guest fails to start: read the error, check
+       `journalctl -u pvedaemon` / the guest's own logs, attempt ONE
+       reasonable fix (e.g. stale lock file, missing storage mount — verify
+       the storage is mounted first: `pvesm status`). If still failing,
+       record it as needing human attention; do not rebuild/restore without
+       consent.
+     - Guests that were STOPPED before the upgrade stay stopped.
+
+  ## Final report (required)
+
+  Return, in this structure:
+
+    host: {{ host }}
+    upgrade: success|failed|partial  (old pve version -> new pve version)
+    reboot: ok|failed
+    cleanup: ok|notes
+    health: ok|issues (list them)
+    guests:
+      - { guest_id: <id>, guest_type: lxc|vm, name: <name>,
+          was_running: true|false, onboot: true|false,
+          now_running: true|false, notes: <...> }
+    failures: <exact error text for anything that failed, and what was tried>
+
+  The parent orchestrator uses the `guests` list to drive guest upgrades —
+  be precise and complete with it.
+
+extensions:
+  - type: builtin
+    name: developer
+    timeout: 300
+    bundled: true
+
+settings:
+  temperature: 0.2
+  # Safety bound: this recipe needs 3 turns (build, run+download, final_output).
+  # Without it a model that misses the last call spirals instead of stopping.
+  max_turns: 200

@@ -1,0 +1,216 @@
+# ============================================================================
+# Proxmox Guest Upgrade — single LXC or VM (subrecipe)
+#
+# Upgrades packages inside ONE guest: LXC via `pct exec`, VM via
+# qemu-guest-agent or SSH. Takes a snapshot BEFORE upgrading (rollback
+# point for VMs via `qm rollback`, LXCs via `pct resume`). Cleans stale
+# packages, verifies health.
+#
+# USAGE (headless):
+#   goose run --recipe proxmox-upgrade-guest.yaml \
+#     --params host=pve1 --params guest_id=101 --params guest_type=lxc \
+#     --provider <your-provider> --model <your-model>
+#
+# EXAMPLES:
+#   # Local Ollama:
+#   goose run --recipe proxmox-upgrade-guest.yaml \
+#     --params host=pve1 --params guest_id=101 --params guest_type=lxc \
+#     --provider ollama --model llama3.3
+#
+#   # Anthropic:
+#   goose run --recipe proxmox-upgrade-guest.yaml \
+#     --params host=pve1 --params guest_id=101 --params guest_type=vm \
+#     --provider anthropic --model claude-sonnet-4-5
+#
+# guest_type must be one of: lxc, vm
+#
+# NOTE: provider/model are intentionally NOT hardcoded here — pass them via
+# --provider/--model so the recipe works on any machine.
+# ============================================================================
+version: "1.0.0"
+title: "Proxmox Guest Upgrade (single LXC or VM)"
+description: >
+  Subrecipe: upgrade packages inside ONE guest (LXC via pct exec, VM via
+  qemu-guest-agent or SSH), clean stale packages, verify health. Mirrors the
+  host-upgrade flow at guest scale. No destructive action without consent.
+
+parameters:
+  - key: host
+    input_type: string
+    requirement: required
+    description: "Hostname or IP of the Proxmox host the guest lives on."
+  - key: guest_id
+    input_type: string
+    requirement: required
+    description: "VMID of the guest (LXC or VM)."
+  - key: guest_type
+    input_type: select
+    requirement: required
+    options:
+      - lxc
+      - vm
+    description: "Whether the guest is an LXC container or a VM."
+  - key: log_file
+    input_type: string
+    requirement: optional
+    default: "./proxmox-upgrade.log"
+    description: "Path to the append-only action log for this run."
+
+prompt: |
+  You are upgrading ONE guest on a Proxmox host.
+    host:       {{ host }}
+    guest_id:   {{ guest_id }}
+    guest_type: {{ guest_type }}   (lxc or vm)
+
+  Access the guest:
+    - LXC: run commands on the host and exec into the container:
+      `ssh root@{{ host }} 'pct exec {{ guest_id }} -- <cmd>'`
+    - VM:  prefer the QEMU guest agent:
+      `ssh root@{{ host }} 'qm agent {{ guest_id }} -- <cmd>'`
+      If the agent is unavailable, fall back to SSH into the guest's IP
+      (find it with `qm config {{ guest_id }}` / ARP). If neither works,
+      report and STOP for this guest.
+
+  Determine the guest OS first (`cat /etc/os-release` inside the guest) and
+  use the matching package manager (apt for Debian/Ubuntu, dnf/yum for
+  RHEL-family, apk for Alpine, zypper for SUSE). The steps below assume
+  apt; adapt commands for other managers.
+
+  ## Phase 0 — Preflight
+
+  1. Verify you can reach the guest and identify its OS.
+  2. Record current state: is it running? (On the host: `pct status
+     {{ guest_id }}` or `qm status {{ guest_id }}`.)
+  3. If the guest is STOPPED: start it first
+     (`pct start` / `qm start`), wait for it to be reachable, and remember
+     that it was originally stopped so you can stop it again at the end.
+
+  ## Phase 0.5 — Snapshot for rollback (BEFORE any upgrade)
+
+  Take a snapshot first so a failed upgrade can be rolled back.
+
+  - VM: `ssh root@{{ host }} 'qm snapshot {{ guest_id }} pre-upgrade-{{ guest_id }}'`
+    (snapshots all disks by default; add `--vmstate` if the guest is
+    running and you want memory state too). Record the snapshot name.
+  - LXC: `ssh root@{{ host }} 'pct snapshot {{ guest_id }} pre-upgrade-{{ guest_id }}'`
+    (requires the container to be running; if stopped, start it first).
+  - If a snapshot with that name already exists, use a unique suffix
+    (e.g. `pre-upgrade-{{ guest_id }}-2`) rather than failing.
+  - If snapshotting FAILS (e.g. no space on the storage): report it and
+    ask the user whether to proceed without a snapshot or abort. Do not
+    silently continue.
+  - Remember the snapshot name — it is reported in the final summary and
+    is the rollback point if Phase 1 leaves the guest broken.
+
+  ## Phase 1 — Package upgrade
+
+  1. Update package lists: `apt update` (or equivalent).
+  2. Full upgrade: `apt full-upgrade -y` (or `dnf upgrade -y`,
+     `apk upgrade`, `zypper up`).
+  3. If it fails or leaves the package system broken, attempt ONE repair
+     (`dpkg --configure -a` / `apt --fix-broken install -y`, or the
+     equivalent). If still broken: STOP for this guest, report exact
+     errors. Do not proceed to cleanup on a broken package system.
+     ROLLBACK OPTION: the Phase 0.5 snapshot is the rollback point —
+     VM: `qm rollback {{ guest_id }} <snapshot-name>` (guest must be
+     stopped); LXC: `pct resume {{ guest_id }} <snapshot-name>`. Only
+     roll back with explicit user consent (it discards post-upgrade
+     state).
+
+  ## Phase 2 — Cleanup stale/redundant packages
+
+  1. `apt autoclean -y`
+  2. `apt autoremove --purge -y`
+     (equivalents: `dnf autoremove -y`, `apk auto-clean`,
+     `zypper packages --unneeded` + remove)
+  3. Do not remove anything the tool did not explicitly propose.
+
+  ## Phase 3 — Health verification (lightweight)
+
+  1. Network inside the guest: default route + ping gateway + DNS resolve.
+  2. `systemctl --failed` inside the guest — flag failed units.
+  3. `dmesg --level=err,crit | tail -30` and
+     `journalctl -p err -b --no-pager | tail -30` — flag anything new.
+  4. For LXCs only, from the host: `pct config {{ guest_id }}` still sane
+     (no dangling mounts), and the container's services respond.
+  5. For VMs only, from the host: `qm status {{ guest_id }}` reports
+     'running' and the guest agent responds
+     (`qm agent {{ guest_id }} ping`).
+
+  ## Phase 4 — Restore original run-state
+
+  If the guest was STOPPED before this recipe started it (Phase 0), shut it
+  down gracefully now (`pct shutdown` / `qm shutdown --timeout 60`, force
+  after 60s — same rule as the host recipe). Otherwise leave it running.
+
+  ## Final report
+
+  Report per guest: upgrade result, snapshot name taken (and whether it
+  was kept or used for rollback), cleanup result, health findings, and
+  final run-state. Recommend deleting the snapshot
+  (`qm delsnapshot` / `pct delsnapshot`) once the guest is confirmed
+  healthy — but do NOT delete it automatically; leave that to the user.
+
+
+
+  ## Ordered steps output (required — at start)
+
+  Before executing anything, print the FULL ordered step list for this
+  run to the user, numbered, exactly as it will be executed, e.g.:
+
+    Planned steps for this run:
+      1. [phase0]   SSH connectivity + inventory (host/guests, holds, dpkg state)
+      2. [phase0.5] Snapshot each guest for rollback (VM: qm snapshot, LXC: pct snapshot)
+      3. [phase1]   apt update + apt full-upgrade -y (repair once if broken)
+      4. [phase2]   apt autoclean + autoremove --purge
+      5. [phase3]   Health checks (network, failed units, dmesg/journal)
+      6. [phase4]   Restore original run-state (stop guests that were stopped)
+      7. [final]    Summary report + log file path
+
+  Adapt the list to the actual parameters (which hosts/guests, which
+  phases apply). Print it BEFORE the first action so the user knows
+  what is about to happen and in what order.
+
+  ## Logging (required — every step)
+
+  Append one line per action to `{{ log_file }}` (create it if missing;
+  create the directory if needed). Format:
+
+    <ISO-8601 timestamp> | <phase> | <action> | <result>
+
+  Examples:
+    2026-12-11T23:30:00Z | phase0 | ssh connectivity check bee1 | ok
+    2026-12-11T23:31:12Z | phase0.5 | qm snapshot 101 pre-upgrade-101 | ok
+    2026-12-11T23:45:03Z | phase1 | apt full-upgrade -y | 62 packages upgraded
+    2026-12-11T23:50:00Z | phase3 | systemctl --failed | 1 failed unit (sep5.service)
+
+  Log EVERY command you run and its outcome — including failures and
+  retries. The log is the audit trail; if a later step needs to explain
+  an earlier one, the log must contain it. Flush after each line (append
+  mode, no buffering).
+
+  ## Rules
+
+  - No destructive action (rebuild, restore, config rewrites, volume
+    changes) without explicit user consent.
+  - One guest at a time; never touch sibling guests.
+
+  ## Final report (required)
+
+    host: {{ host }}
+    guest: {{ guest_id }} ({{ guest_type }})
+    upgrade: success|failed|partial
+    cleanup: ok|notes
+    health: ok|issues (list them)
+    final_state: running|stopped
+    failures: <exact error text and what was tried>
+
+extensions:
+  - type: builtin
+    name: developer
+    timeout: 300
+    bundled: true
+
+settings:
+  temperature: 0.2
+  max_turns: 100

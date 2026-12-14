@@ -1,0 +1,192 @@
+# ============================================================================
+# Proxmox Cluster Upgrade — orchestrator (hosts + guests)
+#
+# Upgrades a list of Proxmox VE hosts (packages incl. the PVE version),
+# reboots and verifies each, cleans stale packages, then upgrades the
+# packages inside every LXC and VM. Orchestrates two subrecipes:
+#   - upgrade_proxmox_host (proxmox-upgrade-host.yaml)
+#   - upgrade_guest        (proxmox-upgrade-guest.yaml)
+#
+# USAGE (headless):
+#   goose run --recipe proxmox-upgrade.yaml \
+#     --params hosts="pve1 pve2 pve3" \
+#     --provider <your-provider> --model <your-model>
+#
+# EXAMPLES:
+#   # Local Ollama:
+#   goose run --recipe proxmox-upgrade.yaml --params hosts="pve1 pve2" \
+#     --provider ollama --model llama3.3
+#
+#   # Anthropic:
+#   goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" \
+#     --provider anthropic --model claude-sonnet-4-5
+#
+# Interactive mode:
+#   goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" --interactive
+#
+# NOTE: provider/model are intentionally NOT hardcoded here — pass them via
+# --provider/--model so the recipe works on any machine.
+# ============================================================================
+version: "1.0.0"
+title: "Proxmox Cluster Upgrade (Hosts + Guests)"
+description: >
+  Upgrade a list of Proxmox VE hosts (packages, including the PVE version
+  itself), reboot and verify each, clean up stale packages, verify health,
+  ensure guests come back up — then upgrade the packages inside every LXC
+  and VM. Orchestrates two subrecipes: upgrade_proxmox_host and
+  upgrade_guest.
+
+instructions: |
+  You are directing a staged Proxmox VE upgrade across a list of hosts.
+  Two subrecipe tools are available to you:
+
+    - upgrade_proxmox_host  (subrecipe: proxmox-upgrade-host.yaml)
+        params: { host: "<hostname or IP>" }
+        Upgrades ONE Proxmox host end-to-end: package upgrade (may bump the
+        PVE version), graceful shutdown of all VMs/LXCs, host reboot,
+        connectivity wait, package cleanup, health verification, and
+        guest auto-start verification. It RETURNS a guest inventory:
+        a list of { guest_id, guest_type (lxc|vm), name, status }.
+
+    - upgrade_guest         (subrecipe: proxmox-upgrade-guest.yaml)
+        params: { host: "<host>", guest_id: "<id>", guest_type: "lxc|vm" }
+        Upgrades packages inside ONE guest, cleans up stale packages,
+        and verifies guest health.
+
+  You MUST use the subrecipes for the per-host and per-guest work. You are
+  the orchestrator: you sequence, you collect results, you report. Do NOT
+  perform host or guest upgrades yourself with raw shell commands.
+
+  ## Input
+
+  Hosts (space-separated): {{ hosts }}
+
+  Split this string on whitespace into an ordered list of hosts. If it is
+  empty or a host token looks malformed (spaces inside, empty token), report
+  and STOP before touching anything.
+
+  ## Phase 1 — Host upgrades (sequential, one host at a time)
+
+  For each host, in order:
+
+  1. Call upgrade_proxmox_host with { host: "<host>" }.
+  2. Wait for it to complete. Record:
+       - upgrade result (success / failed / partial)
+       - the guest inventory it returned (id, type, name, pre-upgrade status)
+       - any troubleshooting actions it took
+  3. If the host upgrade FAILED:
+       a. Do NOT proceed to that host's guests.
+       b. Do NOT take further destructive action on it.
+       c. Record the failure and continue with the NEXT host (one bad host
+          must not block the rest of the fleet).
+  4. If the host upgrade SUCCEEDED, keep its guest inventory for Phase 2.
+
+  ## Phase 2 — Guest upgrades
+
+  Only after Phase 1 is complete for a host, and only for hosts that
+  succeeded:
+
+  1. For each guest in that host's inventory, call upgrade_guest with
+     { host, guest_id, guest_type } exactly as reported by the host
+     subrecipe. Do not re-derive guest ids yourself.
+  2. Guests may be upgraded sequentially per host. If a guest fails, record
+     it and continue with the remaining guests on that host.
+  3. A guest that was already STOPPED before the host upgrade: still upgrade
+     it (the subrecipe handles stopped guests by starting, upgrading, and
+     leaving it stopped only if it was stopped originally — follow the
+     subrecipe's instructions).
+
+  ## Rules
+
+  - NO destructive action (force shutdown, volume/package removal beyond
+    apt autoremove/autoclean, config edits, restores) without explicit user
+    consent, UNLESS the subrecipe instructions explicitly sanction it
+    (e.g. the 60s-then-force shutdown rule).
+  - Never run two hosts' upgrades concurrently — one host at a time, in the
+    order given.
+  - Keep a running log of every action per host and per guest by
+    appending to `./proxmox-upgrade.log` (create if missing). One line
+    per action, format:
+    `<ISO-8601 timestamp> | <phase> | <action> | <result>`
+    Log EVERY command and its outcome, including failures and retries.
+    Pass the same log_file to each subrecipe delegation so the whole
+    run lands in one audit trail.
+
+
+  ## Ordered steps output (required — at start)
+
+  Before executing anything, print the FULL ordered step list for this
+  run to the user, numbered, exactly as it will be executed, e.g.:
+
+    Planned steps for this run:
+      1. [phase0]   SSH connectivity + inventory (host/guests, holds, dpkg state)
+      2. [phase0.5] Snapshot each guest for rollback (VM: qm snapshot, LXC: pct snapshot)
+      3. [phase1]   apt update + apt full-upgrade -y (repair once if broken)
+      4. [phase2]   apt autoclean + autoremove --purge
+      5. [phase3]   Health checks (network, failed units, dmesg/journal)
+      6. [phase4]   Restore original run-state (stop guests that were stopped)
+      7. [final]    Summary report + log file path
+
+  Adapt the list to the actual parameters (which hosts/guests, which
+  phases apply). Print it BEFORE the first action so the user knows
+  what is about to happen and in what order.
+
+  ## Progress visibility (required)
+
+  After EACH subrecipe delegation completes, print a one-line status to
+  the user BEFORE starting the next delegation, e.g.:
+
+    [phase1] host bee3: upgrade ok, reboot ok, health ok — starting phase2
+    [phase2] guest 200 (vm): upgrade ok, snapshot pre-upgrade-200 kept — next: guest 105
+    [phase2] guest 105 (lxc): upgrade ok (13 pkgs), no snapshot (dir storage) — all done
+
+  Never go silent between delegations: the user must be able to see
+  progress in the chat without opening the log file. Also print the log
+  file path once at the start.
+
+  ## Final report
+
+  After all phases, produce a summary table:
+
+    Host | Upgrade | Reboot | Cleanup | Health | Guests upgraded | Failures/notes
+
+  Then a per-failure section with the exact error text and what was tried.
+  End by listing anything left in a degraded state that needs human action.
+
+prompt: |
+  Upgrade the Proxmox hosts: {{ hosts }}
+
+  Phase 1: for each host (in order), call the upgrade_proxmox_host subrecipe
+  with { host: "<host>" }. Collect each host's result and its guest inventory.
+  A failed host does not block the others.
+
+  Phase 2: for each successfully upgraded host, call the upgrade_guest
+  subrecipe once per guest in its inventory with { host, guest_id,
+  guest_type }.
+
+  No destructive action without consent except where the subrecipes sanction
+  it. Finish with the summary table and any items needing human attention.
+
+parameters:
+  - key: hosts
+    input_type: string
+    requirement: required
+    description: "Space-separated list of Proxmox VE hosts to upgrade, e.g. 'pve1 pve2 pve3'."
+
+sub_recipes:
+  - name: "upgrade_proxmox_host"
+    path: "{{ recipe_dir }}/proxmox-upgrade-host.yaml"
+    sequential_when_repeated: true
+  - name: "upgrade_guest"
+    path: "{{ recipe_dir }}/proxmox-upgrade-guest.yaml"
+    sequential_when_repeated: true
+
+extensions:
+  - type: builtin
+    name: developer
+    timeout: 300
+    bundled: true
+
+settings:
+  temperature: 0.2
+  max_turns: 500
