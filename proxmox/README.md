@@ -60,7 +60,7 @@ final summary table plus a list of anything needing human attention.
 
 ## Prerequisites
 
-1. **[goose](https://github.com/aaif/goose)** installed, with an LLM provider
+1. **[goose](https://github.com/block/goose)** installed, with an LLM provider
    configured (e.g. Anthropic API key, or a local Ollama model).
 2. **Root SSH access** from the machine running goose to every Proxmox host:
    - Key-based auth must already work (`ssh root@<host>` with no password).
@@ -74,7 +74,7 @@ All examples assume you are in the directory containing the recipe files.
 Provider and model are deliberately not hardcoded in the recipes; pass
 `--provider` and `--model` for whatever you have configured.
 
-### Interactive mode (watch and approve each step) — start here
+### Interactive mode (chat with agent for ongoing task) — start here
 
 ```bash
 goose run --recipe proxmox-upgrade.yaml --params hosts="pve1" --interactive

@@ -1,7 +1,7 @@
 # Batch image generation with goose + ComfyUI
 
 ## The tools
-- **[goose](https://github.com/block/goose)** is an open-source AI agent from Block that runs on your machine. It uses a language model and extensions to carry out tasks, and its [recipes](https://block.github.io/goose/docs/guides/recipes/) package a task as a reusable YAML file. A recipe can hand work to subrecipes, which is how this demo runs one generation per checkpoint.
+- **[goose](https://github.com/aaif-goose/goose)** is an open-source AI agent, now hosted by the Agentic AI Foundation, that runs on your machine. It uses a language model and extensions to carry out tasks, and its [recipes](https://block.github.io/goose/docs/guides/recipes/) package a task as a reusable YAML file. A recipe can hand work to subrecipes, which is how this demo runs one generation per checkpoint.
 - **[ComfyUI](https://www.comfy.org)** is an open-source, node-based tool for generating images, video and audio with diffusion models. A workflow is a graph of nodes, and a ComfyUI server can be driven over HTTP, which is how goose controls it here. See the [ComfyUI docs](https://docs.comfy.org).
 
 Outputs from a sample run for 10 in the batch can be found under [outputs](outputs)
